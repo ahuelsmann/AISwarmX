@@ -10,12 +10,14 @@ public sealed partial class AntigravityMonitorProvider
 {
     internal static string? DetectAntigravityRateLimit(
         string antigravityHomePath,
-        string conversationId,
+        string? conversationId,
         string monitorModel,
         DateTimeOffset? lastActivityUtc,
         IReadOnlyList<string> transcriptCandidateIds,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        out bool hasKnownQuota)
     {
+        hasKnownQuota = false;
         var quotaPrefix = GetModelQuotaKeyPrefix(monitorModel);
         var hasPositiveQuotaSnapshot = false;
         DateTimeOffset? positiveSnapshotUtc = null;
@@ -56,6 +58,9 @@ public sealed partial class AntigravityMonitorProvider
                     remainingPct > 0)
                 {
                     hasPositiveQuotaSnapshot = true;
+                    hasKnownQuota = DateTimeOffset.TryParse(resetRaw, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var positiveResetUtc) &&
+                        positiveResetUtc > now;
                     positiveSnapshotUtc = lastWriteUtc;
                     break;
                 }
@@ -82,6 +87,7 @@ public sealed partial class AntigravityMonitorProvider
             return null;
         }
 
+        hasKnownQuota = false;
         if (latestExpiredResetUtc.HasValue &&
             (!lastActivityUtc.HasValue || lastActivityUtc.Value <= latestExpiredResetUtc.Value))
         {
@@ -93,10 +99,14 @@ public sealed partial class AntigravityMonitorProvider
             return null;
         }
 
-        return InspectConversationDbRateLimit(antigravityHomePath, conversationId);
+        return InspectConversationDbRateLimit(antigravityHomePath, conversationId, lastActivityUtc, now);
     }
 
-    private static string? InspectConversationDbRateLimit(string antigravityHomePath, string conversationId)
+    private static string? InspectConversationDbRateLimit(
+        string antigravityHomePath,
+        string? conversationId,
+        DateTimeOffset? lastActivityUtc,
+        DateTimeOffset now)
     {
         if (string.IsNullOrWhiteSpace(antigravityHomePath) || string.IsNullOrWhiteSpace(conversationId))
         {
@@ -133,6 +143,12 @@ public sealed partial class AntigravityMonitorProvider
                 _ => string.Empty
             };
 
+            var countdown = IndividualQuotaCountdownRegex().Match(payloadText);
+            if (countdown.Success)
+            {
+                return FormatIndividualQuotaReset(countdown, lastActivityUtc, now);
+            }
+
             if (payloadText.Contains("RESOURCE_EXHAUSTED", StringComparison.OrdinalIgnoreCase) ||
                 payloadText.Contains("INSUFFICIENT_G1_CREDITS_BALANCE", StringComparison.OrdinalIgnoreCase) ||
                 payloadText.Contains("credits balance is too low", StringComparison.OrdinalIgnoreCase))
@@ -147,6 +163,26 @@ public sealed partial class AntigravityMonitorProvider
             return null;
         }
     }
+
+    private static string? FormatIndividualQuotaReset(Match countdown, DateTimeOffset? lastActivityUtc, DateTimeOffset now)
+    {
+        // This is the latest error step of the selected conversation. Its summary supplies the activity time.
+        if (lastActivityUtc is not { } activity || activity > now)
+        {
+            return null;
+        }
+
+        var wait = TimeSpan.FromHours(int.Parse(countdown.Groups["hours"].ValueSpan, CultureInfo.InvariantCulture))
+            + TimeSpan.FromMinutes(int.Parse(countdown.Groups["minutes"].ValueSpan, CultureInfo.InvariantCulture))
+            + TimeSpan.FromSeconds(int.Parse(countdown.Groups["seconds"].ValueSpan, CultureInfo.InvariantCulture));
+        return wait > now - activity && wait <= DateTimeOffset.MaxValue - activity
+            ? FormatAntigravityResetLabel(activity + wait, now)
+            : null;
+    }
+
+    [GeneratedRegex(@"\bIndividual quota reached\.[^\r\n]{0,256}?\bResets in (?<hours>[0-9]{1,4})h(?<minutes>[0-5]?[0-9])m(?<seconds>[0-5]?[0-9])s\b",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex IndividualQuotaCountdownRegex();
 
     private static string FormatAntigravityResetLabel(DateTimeOffset resetUtc, DateTimeOffset nowUtc)
     {

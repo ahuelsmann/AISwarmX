@@ -113,9 +113,9 @@ public sealed class MonitorProvidersTests
 
         var provider = new AntigravityMonitorProvider();
         var missingResult = await provider.GetMonitorAsync(paths, CancellationToken.None);
-        Assert.Equal("idle", missingResult.State);
+        Assert.Equal("quota_unknown", missingResult.State);
         Assert.Equal("ok", missingResult.Source.Status);
-        Assert.Equal("Sessionless on-demand ready.", missingResult.Source.Notice);
+        Assert.Null(missingResult.RateLimitResetLabel);
         Assert.Equal("Gemini 4 Carbon", missingResult.DisplayName);
 
         var dbPath = Path.Combine(fx.AntigravityHomePath, "conversation_summaries.db");
@@ -491,7 +491,7 @@ public sealed class MonitorProvidersTests
                 last_modified_time TEXT,
                 source TEXT
             );
-            INSERT INTO conversation_summaries VALUES ('gem-root', 'MOBAi Antigravity Gemini', 'CASCADE_RUN_STATUS_RUNNING', '{nowIso}', '');
+            INSERT INTO conversation_summaries VALUES ('gem-root', 'MOBAi Antigravity Gemini', 'CASCADE_RUN_STATUS_IDLE', '{nowIso}', '');
             INSERT INTO conversation_summaries VALUES ('opus-root', 'MOBAi Antigravity Opus', 'CASCADE_RUN_STATUS_IDLE', '{nowIso}', '');
             """);
 
@@ -516,7 +516,7 @@ public sealed class MonitorProvidersTests
         var signal1Heads = await provider.GetMonitorsAsync(paths, CancellationToken.None);
 
         Assert.Equal(2, signal1Heads.Count);
-        Assert.Equal("busy", signal1Heads[0].State);
+        Assert.Equal("standby", signal1Heads[0].State);
         Assert.Null(signal1Heads[0].RateLimitResetLabel);
         Assert.Equal("rate_limited", signal1Heads[1].State);
         Assert.Equal(expectedResetLabel, signal1Heads[1].RateLimitResetLabel);
@@ -538,9 +538,49 @@ public sealed class MonitorProvidersTests
 
         var signal2Heads = await provider.GetMonitorsAsync(paths, CancellationToken.None);
 
+        Assert.Equal("quota_unknown", signal2Heads[0].State);
         Assert.Equal("rate_limited", signal2Heads[1].State);
         Assert.Equal("Quota exhausted (HTTP 429)", signal2Heads[1].RateLimitResetLabel);
         Assert.DoesNotContain(secretUserText, signal2Heads[1].Source.Notice ?? string.Empty);
+    }
+
+    [Theory]
+    [InlineData(2, "rate_limited")]
+    [InlineData(107, "quota_unknown")]
+    public async Task AntigravityMonitorProvider_RecognizesGeminiQuotaCountdownUntilReset(int hoursSinceError, string expectedState)
+    {
+        using var fx = new TempDashboardFixture();
+        var paths = new ResolvedDashboardPaths(
+            fx.AgentsFlowPath, fx.MobaFlowPath, fx.ClaudeHomePath, fx.CodexHomePath,
+            fx.AntigravityHomePath, fx.GeminiConfigPath, string.Empty);
+        var now = new DateTimeOffset(2026, 12, 5, 10, 0, 0, TimeSpan.Zero);
+        var activity = now.AddHours(-hoursSinceError);
+        TempDashboardFixture.CreateSqliteDb(Path.Combine(fx.AntigravityHomePath, "conversation_summaries.db"), $"""
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, last_modified_time TEXT, source TEXT
+            );
+            INSERT INTO conversation_summaries VALUES ('gem-root', 'AGENTSflow Antigravity Gemini', 'CASCADE_RUN_STATUS_IDLE', '{activity:O}', '');
+            """);
+        TempDashboardFixture.CreateSqliteDb(Path.Combine(fx.AntigravityHomePath, "conversations", "gem-root.db"), """
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload TEXT);
+            INSERT INTO steps VALUES (1, 17, 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 105h49m37s.');
+            """);
+
+        var monitor = await new AntigravityMonitorProvider(new FixedTimeProvider(now))
+            .GetMonitorAsync(paths, CancellationToken.None);
+
+        Assert.Equal(expectedState, monitor.State);
+        if (expectedState == "rate_limited")
+        {
+            var resetLocal = activity.AddHours(105).AddMinutes(49).AddSeconds(37).ToLocalTime();
+            Assert.Equal(
+                $"{resetLocal.ToString("MMM d, HH:mm", System.Globalization.CultureInfo.InvariantCulture)} · quota exhausted",
+                monitor.RateLimitResetLabel);
+        }
+        else
+        {
+            Assert.Null(monitor.RateLimitResetLabel);
+        }
     }
 
     [Fact]
@@ -555,7 +595,7 @@ public sealed class MonitorProvidersTests
         var stale30MinAgo = now.AddMinutes(-30);
         var active2MinAgo = now.AddMinutes(-2);
 
-        // (a) Antigravity running + last activity 30 min ago -> "idle"
+        // (a) Stale Gemini activity with no quota data -> "quota_unknown"
         // (b) Antigravity running + last activity 2 min ago -> "busy"
         var agDbPath = Path.Combine(fx.AntigravityHomePath, "conversation_summaries.db");
         TempDashboardFixture.CreateSqliteDb(agDbPath, $"""
@@ -574,7 +614,7 @@ public sealed class MonitorProvidersTests
         var agMonitors = await agProvider.GetMonitorsAsync(paths, CancellationToken.None);
 
         Assert.Equal(2, agMonitors.Count);
-        Assert.Equal("idle", agMonitors[0].State);
+        Assert.Equal("quota_unknown", agMonitors[0].State);
         Assert.Equal("busy", agMonitors[1].State);
 
         // (c) Claude busy + stale activity -> "idle"
@@ -596,7 +636,7 @@ public sealed class MonitorProvidersTests
 
         // (d) Configurable BusyIdleAfterMinutes threshold:
         // - 45 min keeps a 30-min-old session "busy"
-        // - 1 min downgrades a 2-min-old session to "idle"
+        // - 1 min downgrades a 2-min-old session to "idle" or "quota_unknown"
         // - Non-positive BusyIdleAfterMinutes falls back to default 10 min
         var lenientOptions = new DashboardOptions { BusyIdleAfterMinutes = 45 };
         var strictOptions = new DashboardOptions { BusyIdleAfterMinutes = 1 };
@@ -609,7 +649,7 @@ public sealed class MonitorProvidersTests
         Assert.Equal("busy", agLenient[1].State);
 
         var agStrict = await agProvider.GetMonitorsAsync(paths, strictOptions.ResolveBusyIdleThreshold(), CancellationToken.None);
-        Assert.Equal("idle", agStrict[0].State);
+        Assert.Equal("quota_unknown", agStrict[0].State);
         Assert.Equal("idle", agStrict[1].State);
 
         var claudeLenient = await claudeProvider.GetMonitorAsync(paths, lenientOptions.ResolveBusyIdleThreshold(), CancellationToken.None);
@@ -882,7 +922,7 @@ public sealed class MonitorProvidersTests
         Assert.Equal(2, agHeads.Count);
         Assert.Equal("Gemini 4 Carbon", agHeads[0].DisplayName);
         Assert.Equal("Gemini 4 Carbon", agHeads[0].Model);
-        Assert.Equal("idle", agHeads[0].State);
+        Assert.Equal("quota_unknown", agHeads[0].State);
         Assert.Equal("Claude Opus 5.5 (Fallback)", agHeads[1].DisplayName);
         Assert.Equal("Claude Opus 5.5", agHeads[1].Model);
         Assert.Equal("standby", agHeads[1].State);
@@ -1049,7 +1089,8 @@ public sealed class MonitorProvidersTests
         Assert.Equal("Technical Director & Architecture", codex.Role);
 
         var ag = await new AntigravityMonitorProvider().GetMonitorsAsync(paths, CancellationToken.None);
-        Assert.All(ag, m => Assert.Equal("idle", m.State));
+        Assert.Equal("quota_unknown", ag[0].State);
+        Assert.Equal("idle", ag[1].State);
         Assert.Equal("Gemini 4 Carbon", ag[0].Model);
         Assert.Equal("Claude Opus 5.5", ag[1].Model);
     }

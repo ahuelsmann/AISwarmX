@@ -101,6 +101,9 @@ function MonitorStateBadge({ monitorId, state }: Readonly<{ monitorId?: string; 
     const label = monitorId === 'antigravity-opus-head' ? 'Standby · Fallback' : 'Ready · On-Demand';
     return <Badge appearance="tint" color="success" shape="rounded" icon={<CheckmarkCircle16Regular />}>{label}</Badge>;
   }
+  if (state === 'quota_unknown') {
+    return <Badge appearance="tint" color="subtle" shape="rounded" icon={<Clock16Regular />}>Quota-Status unbekannt</Badge>;
+  }
   if (state === 'rate_limited') {
     return <Badge appearance="tint" color="warning" shape="rounded" icon={<Timer16Regular />}>Quota Pause</Badge>;
   }

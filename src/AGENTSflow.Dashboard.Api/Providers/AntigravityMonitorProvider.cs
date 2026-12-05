@@ -99,7 +99,7 @@ public sealed partial class AntigravityMonitorProvider
         {
             IReadOnlyList<MonitorInfo> ready =
             [
-                Ready(ArgonMonitorId, ArgonDisplayName, ArgonRole, ArgonProfile, now, DefaultArgonModel),
+                BuildSessionlessGeminiMonitor(now),
                 Ready(OpusMonitorId, OpusDisplayName, OpusRole, OpusProfile, now, DefaultOpusModel)
             ];
             return Task.FromResult(ready);
@@ -189,7 +189,7 @@ public sealed partial class AntigravityMonitorProvider
             emptySet);
         return
         [
-            Ready(ArgonMonitorId, ArgonDisplayName, ArgonRole, ArgonProfile, now, DefaultArgonModel, scopedRunning.Count, emptyArgonByModel),
+            BuildSessionlessGeminiMonitor(now, activeSubAgentsByModel: emptyArgonByModel, activeSubAgentCount: scopedRunning.Count),
             Ready(OpusMonitorId, OpusDisplayName, OpusRole, OpusProfile, now, DefaultOpusModel)
         ];
     }
@@ -203,13 +203,10 @@ public sealed partial class AntigravityMonitorProvider
     {
         if (argonSelected is null)
         {
-            return Ready(
-                ArgonMonitorId,
-                ArgonDisplayName,
-                ArgonRole,
-                ArgonProfile,
-                context.Now,
-                DefaultArgonModel);
+            var quotaPause = DetectAntigravityRateLimit(
+                context.AntigravityHomePath, null, DefaultArgonModel, null, context.CandidateIds, context.Now,
+                out var hasKnownSessionlessQuota);
+            return BuildSessionlessGeminiMonitor(context.Now, quotaPause, hasKnownSessionlessQuota);
         }
 
         var legacyMatched = string.Equals(argonSelected.Title.Trim(), LegacyDisplayName, StringComparison.OrdinalIgnoreCase);
@@ -222,8 +219,9 @@ public sealed partial class AntigravityMonitorProvider
             model,
             lastActivityUtc,
             context.CandidateIds,
-            context.Now);
-        return BuildMonitorInfo(
+            context.Now,
+            out var hasKnownQuota);
+        var monitor = BuildMonitorInfo(
             ArgonMonitorId,
             ArgonDisplayName,
             ArgonRole,
@@ -238,6 +236,14 @@ public sealed partial class AntigravityMonitorProvider
             context.Now,
             context.BusyIdleThreshold,
             extraNotice);
+        if (rateLimitResetLabel is not null)
+        {
+            return monitor with { State = "rate_limited", RateLimitResetLabel = rateLimitResetLabel };
+        }
+
+        return !hasKnownQuota && monitor.State != "busy"
+            ? monitor with { State = "quota_unknown" }
+            : monitor;
     }
 
     private static MonitorInfo BuildOpusHeadMonitor(
@@ -268,7 +274,8 @@ public sealed partial class AntigravityMonitorProvider
             model,
             lastActivityUtc,
             context.CandidateIds,
-            context.Now);
+            context.Now,
+            out _);
         return BuildMonitorInfo(
             OpusMonitorId,
             OpusDisplayName,
@@ -357,6 +364,30 @@ public sealed partial class AntigravityMonitorProvider
         }
 
         return list;
+    }
+
+    private static MonitorInfo BuildSessionlessGeminiMonitor(
+        DateTimeOffset now,
+        string? rateLimitResetLabel = null,
+        bool hasKnownQuota = false,
+        int activeSubAgentCount = 0,
+        IReadOnlyDictionary<string, int>? activeSubAgentsByModel = null)
+    {
+        var monitor = Ready(ArgonMonitorId, ArgonDisplayName, ArgonRole, ArgonProfile, now, DefaultArgonModel,
+            activeSubAgentCount, activeSubAgentsByModel);
+        if (rateLimitResetLabel is not null)
+        {
+            return monitor with
+            {
+                State = "rate_limited",
+                RateLimitResetLabel = rateLimitResetLabel,
+                Source = new SourceHealth("ok", now)
+            };
+        }
+
+        return hasKnownQuota
+            ? monitor
+            : monitor with { State = "quota_unknown", Source = new SourceHealth("ok", now) };
     }
 
     private static MonitorInfo Ready(

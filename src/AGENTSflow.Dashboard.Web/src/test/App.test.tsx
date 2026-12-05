@@ -416,12 +416,12 @@ describe('AGENTSflow — Live Operations, Monitors & Grid Layout', () => {
     expect(await screen.findAllByText('Idle')).not.toHaveLength(0);
   });
 
-  it('shows sessionless Core Council agents as Ready · On-Demand without false offline warnings', async () => {
+  it('shows missing Gemini quota telemetry separately from ready agents', async () => {
     const customPayload = createSnapshotFixture();
     customPayload.monitors.summary = undefined;
     customPayload.monitors.monitors = customPayload.monitors.monitors.map((m) => ({
       ...m,
-      state: 'idle',
+      state: m.id === 'antigravity-monitor' ? 'quota_unknown' : 'idle',
       lastActivityUtc: null,
       rateLimitResetLabel: null,
       activeSubAgentCount: 0,
@@ -440,7 +440,9 @@ describe('AGENTSflow — Live Operations, Monitors & Grid Layout', () => {
     expect(
       within(monitorSection).getByRole('heading', { name: 'Core Council · 4 Sessionless Lead Agents' })
     ).toBeInTheDocument();
-    expect(within(monitorSection).getAllByText('Ready · On-Demand')).toHaveLength(3);
+    expect(within(monitorSection).getByText('Quota-Status unbekannt')).toBeInTheDocument();
+    expect(within(monitorSection).getAllByText('Ready · On-Demand')).toHaveLength(2);
+    expect(within(monitorSection).getByText('Quorum 3 / 4 Ready')).toBeInTheDocument();
     expect(within(monitorSection).getAllByText('Standby · Fallback')).toHaveLength(1);
     expect(within(monitorSection).queryByText('Sessionless on-demand ready.')).not.toBeInTheDocument();
     expect(within(monitorSection).queryByText(/Offline \/ Unknown/)).not.toBeInTheDocument();
